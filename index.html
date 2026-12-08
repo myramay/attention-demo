@@ -1,0 +1,292 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Optimal attention allocation</title>
+<style>
+  body { font-family: Arial, Helvetica, sans-serif; color: #000; background: #fff; margin: 20px 28px; font-size: 16px; }
+  input { accent-color: #000; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px 32px; align-items: flex-end; margin-bottom: 14px; }
+  .controls label { display: block; margin-bottom: 2px; }
+  .controls input[type=range] { width: 200px; }
+  .big input[type=range] { width: 320px; }
+  .plots { display: flex; flex-wrap: wrap; gap: 24px; }
+  .plot h2 { font-size: 16px; font-weight: bold; margin: 0 0 4px; }
+  canvas { width: 560px; height: 340px; max-width: 100%; border: 1px solid #000; display: block; }
+  .cap { font-size: 14px; margin: 4px 0 0; max-width: 560px; }
+  .bottom { display: flex; flex-wrap: wrap; gap: 40px; margin-top: 14px; }
+  ol { margin: 4px 0 0; padding-left: 22px; }
+  .sw { display: inline-block; width: 12px; height: 12px; vertical-align: -1px; margin-right: 4px; }
+</style>
+</head>
+<body>
+<h1>Optimal attention allocation</h1>
+<div class="controls">
+  <div class="big"><label for="R">Total attention R = <b id="Rv"></b></label><input id="R" type="range" min="0.5" max="50" step="0.5" value="10"></div>
+  <div><label for="w0"><span class="sw" style="background:#0072B2"></span>Item 1: <span id="p0"></span></label><input id="w0" style="accent-color:#0072B2" type="range" min="1" max="100" value="60"></div>
+  <div><label for="w1"><span class="sw" style="background:#E69F00"></span>Item 2: <span id="p1"></span></label><input id="w1" style="accent-color:#E69F00" type="range" min="1" max="100" value="30"></div>
+  <div><label for="w2"><span class="sw" style="background:#009E73"></span>Item 3: <span id="p2"></span></label><input id="w2" style="accent-color:#009E73" type="range" min="1" max="100" value="10"></div>
+  <div>
+    <div><input type="radio" name="ut" id="ut_exp" checked> <label for="ut_exp" style="display:inline">u(r) = 1 − e<sup>−0.1r</sup> (Example 1)</label></div>
+    <div><input type="radio" name="ut" id="ut_erf"> <label for="ut_erf" style="display:inline">u(r) = ½ + ½ erf(√(r/2)) (Example 2; paper uses R = 1–4)</label></div>
+  </div>
+  <div><button id="reset" type="button">Reset</button></div>
+</div>
+
+<div class="plots">
+  <div class="plot">
+    <h2>Probability-weighted marginal utility, p · u′(r)</h2>
+    <canvas id="cv1"></canvas>
+    <p class="cap">Each item gets attention until its curve falls to the line λ. A curve that starts below λ gets nothing.</p>
+  </div>
+  <div class="plot">
+    <h2>Attention each item gets</h2>
+    <canvas id="cv2"></canvas>
+    <p class="cap">Filled: optimal. Outline: proportional to probability.</p>
+  </div>
+</div>
+
+<div class="bottom">
+  <div><b style="color:#C0392B">λ = <span id="lam"></span></b><br>Expected score: optimal <span id="Uo"></span>, proportional <span id="Up"></span></div>
+  <div><b>Steps</b><ol id="steps"></ol></div>
+</div>
+
+<script>
+var UTIL = {
+  exp: {
+    u: function (r) { return 1 - Math.exp(-0.1 * r); },
+    du: function (r) { return 0.1 * Math.exp(-0.1 * r); },
+    f0: 0.1,
+    inv: function (y) { return y >= 0.1 ? 0 : -10 * Math.log(10 * y); }
+  },
+  erf: {
+    u: function (r) { return 0.5 + 0.5 * erf(Math.sqrt(Math.max(r, 0) / 2)); },
+    du: function (r) { return r <= 0 ? Infinity : Math.exp(-r / 2) / (2 * Math.sqrt(2 * Math.PI * r)); },
+    f0: Infinity,
+    inv: function (y) {
+      var lo = 1e-12, hi = 1;
+      while (UTIL.erf.du(hi) > y) hi *= 2;
+      for (var it = 0; it < 100; it++) {
+        var mid = Math.sqrt(lo * hi);
+        if (UTIL.erf.du(mid) > y) lo = mid; else hi = mid;
+      }
+      return Math.sqrt(lo * hi);
+    }
+  }
+};
+
+function allocate(p, R, ut) {
+  var U = UTIL[ut];
+  var n = p.length;
+  var order = p.map(function (v, i) { return i; }).sort(function (a, b) { return p[b] - p[a]; });
+  var ps = order.map(function (i) { return p[i]; });
+  var steps = [];
+  if (R <= 0) {
+    return { r: p.map(function () { return 0; }), lam: NaN, steps: steps, order: order, k: 0 };
+  }
+  var lam = ps[0] * U.du(R);
+  var k = 1;
+  steps.push({ type: "start", item: order[0], lam: lam });
+  while (k < n) {
+    var firstUnit = ps[k] * U.f0;
+    if (!(lam < firstUnit)) {
+      steps.push({ type: "stop", item: order[k], firstUnit: firstUnit, lam: lam });
+      break;
+    }
+    var kk = k + 1;
+    var demand = function (L) {
+      var s = 0;
+      for (var i = 0; i < kk; i++) s += U.inv(L / ps[i]);
+      return s;
+    };
+    var lo = 1e-12, hi = isFinite(firstUnit) ? firstUnit : 1e6;
+    for (var it = 0; it < 200; it++) {
+      var mid = Math.sqrt(lo * hi);
+      if (demand(mid) > R) lo = mid; else hi = mid;
+    }
+    var newLam = Math.sqrt(lo * hi);
+    steps.push({ type: "add", item: order[k], firstUnit: firstUnit, lam: lam, newLam: newLam });
+    lam = newLam;
+    k = kk;
+  }
+  if (k === n && steps[steps.length - 1].type !== "stop") steps.push({ type: "all" });
+  var rs = new Array(n).fill(0);
+  if (k === 1) {
+    rs[order[0]] = R;
+  } else {
+    var tot = 0;
+    for (var i = 0; i < k; i++) { rs[order[i]] = Math.min(R, U.inv(lam / ps[i])); tot += rs[order[i]]; }
+    for (var j = 0; j < k; j++) rs[order[j]] *= R / tot;
+  }
+  return { r: rs, lam: lam, steps: steps, order: order, k: k };
+}
+
+function expectedScore(p, r, ut) {
+  var s = 0;
+  for (var i = 0; i < p.length; i++) s += p[i] * UTIL[ut].u(r[i]);
+  return s;
+}
+
+function setupCanvas(cv) {
+  var dpr = window.devicePixelRatio || 1;
+  var w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = w * dpr; cv.height = h * dpr;
+  var ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h);
+  ctx.font = "15px Arial, Helvetica, sans-serif";
+  ctx.fillStyle = "#000"; ctx.strokeStyle = "#000";
+  return { ctx: ctx, w: w, h: h };
+}
+
+function fmt(x, d) {
+  if (!isFinite(x)) return "∞";
+  return x.toFixed(d === undefined ? 2 : d);
+}
+
+function linkSliders(ids, onChange) {
+  var els = ids.map(function (id) { return document.getElementById(id); });
+  els.forEach(function (el) { el.min = 1; el.max = 100 - (els.length - 1); });
+  function fix(j) {
+    var v = Math.round(+els[j].value), rest = 100 - v;
+    var others = els.filter(function (_, i) { return i !== j; });
+    var cur = others.map(function (e) { return +e.value; }), tot = cur.reduce(function (a, b) { return a + b; }, 0);
+    var free = rest - others.length;
+    var raw = cur.map(function (c) { return (tot > others.length ? (c - 1) / (tot - others.length) : 1 / others.length) * free; });
+    var out = roundToSum(raw, free, 0);
+    others.forEach(function (e, i) { e.value = out[i] + 1; });
+  }
+  els.forEach(function (el, j) { el.addEventListener("input", function () { fix(j); onChange(); }); });
+  fix(0);
+}
+function roundToSum(vals, total, d) {
+  var m = Math.pow(10, d), T = Math.round(total * m);
+  var fl = vals.map(function (v) { return Math.floor(v * m + 1e-9); });
+  var left = T - fl.reduce(function (a, b) { return a + b; }, 0);
+  var idx = vals.map(function (v, i) { return i; }).sort(function (a, b) { return (vals[b] * m - fl[b]) - (vals[a] * m - fl[a]); });
+  for (var k = 0; k < left && k < idx.length; k++) fl[idx[k]] += 1;
+  return fl.map(function (x) { return x / m; });
+}
+
+function erf(x) {
+  var s = x < 0 ? -1 : 1; x = Math.abs(x);
+  var t = 1 / (1 + 0.3275911 * x);
+  var y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
+  return s * y;
+}
+
+var $ = function (id) { return document.getElementById(id); };
+var COL = ["#0072B2", "#E69F00", "#009E73"];
+function probs() {
+  return [+$("w0").value / 100, +$("w1").value / 100, +$("w2").value / 100];
+}
+function ut() { return $("ut_erf").checked ? "erf" : "exp"; }
+
+function drawPrice(p, R, u, res) {
+  var U = UTIL[u], lam = res.lam;
+  var c = setupCanvas($("cv1")), ctx = c.ctx;
+  var ml = 44, mr = 84, mt = 14, mb = 40, pw = c.w - ml - mr, ph = c.h - mt - mb;
+  var xmax = u === "exp" ? 30 : 6;
+  var ymax = u === "exp" ? 0.105 : 0.4;
+  var X = function (r) { return ml + r / xmax * pw; };
+  var Y = function (v) { return mt + ph - Math.min(v, ymax * 1.5) / ymax * ph; };
+  ctx.strokeStyle = "#000"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(ml, mt); ctx.lineTo(ml, mt + ph); ctx.lineTo(ml + pw, mt + ph); ctx.stroke();
+  ctx.fillStyle = "#000"; ctx.textAlign = "center"; ctx.textBaseline = "top";
+  (xmax === 30 ? [0, 10, 20, 30] : [0, 2, 4, 6]).forEach(function (t) { ctx.fillText(t, X(t), mt + ph + 4); });
+  ctx.fillText("attention r", ml + pw / 2, mt + ph + 20);
+  ctx.save(); ctx.beginPath(); ctx.rect(ml, mt, pw, ph); ctx.clip();
+  for (var i = 0; i < 3; i++) {
+    ctx.strokeStyle = COL[i]; ctx.lineWidth = 2.5; ctx.globalAlpha = res.r[i] > 0 ? 1 : 0.45;
+    ctx.beginPath();
+    for (var s = 0; s <= 300; s++) {
+      var r = Math.max(xmax * s / 300, 0.02);
+      var v = p[i] * U.du(r);
+      if (s === 0) ctx.moveTo(X(r), Y(v)); else ctx.lineTo(X(r), Y(v));
+    }
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = "#C0392B"; ctx.lineWidth = 2; ctx.setLineDash([7, 4]);
+  ctx.beginPath(); ctx.moveTo(ml, Y(lam)); ctx.lineTo(ml + pw, Y(lam)); ctx.stroke(); ctx.setLineDash([]);
+  for (var i = 0; i < 3; i++) if (res.r[i] > 0 && res.r[i] <= xmax) {
+    ctx.fillStyle = COL[i]; ctx.strokeStyle = "#000"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(X(res.r[i]), Y(lam), 6, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+  }
+  ctx.restore();
+  ctx.fillStyle = "#C0392B"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  ctx.font = "bold 16px Arial, Helvetica, sans-serif";
+  ctx.fillText("λ", ml + pw + 6, Y(lam));
+  ctx.font = "14px Arial, Helvetica, sans-serif";
+  var ys = [0, 1, 2].map(function (i) { return Y(p[i] * U.du(xmax)); });
+  for (var i = 0; i < 3; i++) {
+    var y = ys[i];
+    for (var j = 0; j < i; j++) if (Math.abs(y - ys[j]) < 15) y = ys[j] + 15;
+    ys[i] = y;
+    ctx.fillStyle = COL[i];
+    ctx.fillText(res.r[i] > 0 ? "item " + (i + 1) : "item " + (i + 1) + " ✕", ml + pw + 20, y);
+  }
+}
+
+function drawBars(p, R, u, res) {
+  var c = setupCanvas($("cv2")), ctx = c.ctx;
+  var ml = 44, mr = 16, mt = 24, mb = 40, pw = c.w - ml - mr, ph = c.h - mt - mb;
+  var prop = p.map(function (x) { return x * R; });
+  var ymax = R;
+  ctx.strokeStyle = "#000"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(ml, mt); ctx.lineTo(ml, mt + ph); ctx.lineTo(ml + pw, mt + ph); ctx.stroke();
+  ctx.fillStyle = "#000"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  ctx.fillText("0", ml - 6, mt + ph); ctx.fillText(fmt(R, 1), ml - 6, mt);
+  var gw = pw / 3, bw = gw * 0.3;
+  var propL = roundToSum(prop, R, 1), optL = roundToSum(res.r, R, 1);
+  ctx.textAlign = "right"; ctx.textBaseline = "top";
+  ctx.fillText("Each set of bars adds up to " + fmt(R, 1) + " (100%)", c.w - 10, 6);
+  for (var i = 0; i < 3; i++) {
+    var gx = ml + gw * i + gw / 2;
+    var hp = prop[i] / ymax * ph, ho = res.r[i] / ymax * ph;
+    ctx.strokeStyle = COL[i]; ctx.lineWidth = 2;
+    ctx.strokeRect(gx - bw - 3, mt + ph - hp, bw, hp);
+    ctx.fillStyle = COL[i]; ctx.fillRect(gx + 3, mt + ph - ho, bw, ho);
+    ctx.fillStyle = "#000"; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+    ctx.fillText(fmt(propL[i], 1), gx - bw / 2 - 3, mt + ph - hp - 3);
+    ctx.fillText(fmt(optL[i], 1), gx + bw / 2 + 3, mt + ph - ho - 3);
+    ctx.textBaseline = "top";
+    ctx.fillText("item " + (i + 1) + " (" + $("w" + i).value + "%)", gx, mt + ph + 6);
+    if (res.r[i] === 0) { ctx.font = "bold 14px Arial, Helvetica, sans-serif"; ctx.fillText("dropped", gx, mt + ph + 22); ctx.font = "15px Arial, Helvetica, sans-serif"; }
+  }
+}
+
+function draw() {
+  var p = probs(), R = +$("R").value, u = ut();
+  $("Rv").textContent = R;
+  for (var i = 0; i < 3; i++) $("p" + i).textContent = $("w" + i).value + "%";
+  var res = allocate(p, R, u);
+  drawPrice(p, R, u, res);
+  drawBars(p, R, u, res);
+  $("lam").textContent = fmt(res.lam, 4);
+  $("Uo").textContent = fmt(expectedScore(p, res.r, u), 3);
+  $("Up").textContent = fmt(expectedScore(p, p.map(function (x) { return x * R; }), u), 3);
+  var ol = $("steps"); ol.innerHTML = "";
+  res.steps.forEach(function (s) {
+    var li = document.createElement("li");
+    var tag = function (i) { return '<b style="color:' + COL[i] + '">Item ' + (i + 1) + '</b>'; };
+    if (s.type === "start") li.innerHTML = "All attention on " + tag(s.item) + ". λ = " + fmt(s.lam, 4);
+    if (s.type === "add") li.innerHTML = tag(s.item) + ": first unit " + fmt(s.firstUnit, 4) + " > λ " + fmt(s.lam, 4) + " → add, re-split, new λ = " + fmt(s.newLam, 4);
+    if (s.type === "stop") li.innerHTML = tag(s.item) + ": first unit " + fmt(s.firstUnit, 4) + " ≤ λ " + fmt(s.lam, 4) + " → stop (it and the rest get 0)";
+    if (s.type === "all") li.textContent = "No items left: every item gets attention";
+    ol.appendChild(li);
+  });
+}
+linkSliders(["w0", "w1", "w2"], draw);
+$("R").addEventListener("input", draw);
+$("ut_exp").addEventListener("input", function () { $("R").value = 10; if (typeof stage !== "undefined") stage = 0; draw(); });
+$("ut_erf").addEventListener("input", function () { $("R").value = 2; if (typeof stage !== "undefined") stage = 0; draw(); });
+$("reset").addEventListener("click", function () { $("R").value = 10; $("w0").value = 60; $("w1").value = 30; $("w2").value = 10; $("ut_exp").checked = true; draw(); });
+window.addEventListener("resize", draw);
+draw();
+</script>
+</body>
+</html>
